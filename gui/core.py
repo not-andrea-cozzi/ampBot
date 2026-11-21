@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import logging
 import os
+import sys
 
 os.environ.setdefault("QT_API", "pyside6")
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtWidgets import QPlainTextEdit
+from PySide6.QtGui import QCloseEvent, QTextCursor
+from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
 from bot.cli import apply_overrides
 from bot.config.loader import ConfigError, ConfigLoader
@@ -92,32 +93,62 @@ class LogView(QPlainTextEdit):
         self.setReadOnly(True)
         self.setMaximumBlockCount(5000)
         self._buf: list[str] = []
+        self._autoscroll = True
         bridge.text.connect(self._push)
-        t = QTimer(self)
-        t.timeout.connect(self._flush)
-        t.start(150)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._flush)
+        self._timer.start(150)
+        self._bridge = bridge
+
+    def stop(self):
+        """Ferma il timer e scollega il bridge: nessun override Python di Qt
+        può più fire dopo la chiamata, evitando che Shiboken abortisca
+        (storePythonOverrideErrorOrPrint -> SIGABRT) durante l'uscita."""
+        try:
+            self._timer.stop()
+            self._bridge.text.disconnect(self._push)
+        except Exception:
+            pass
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Ferma il timer e scollega il bridge prima della distruzione, così
+        nessun callback può fire su un oggetto già in fase di pulizia."""
+        self.stop()
+        super().closeEvent(event)
 
     def _push(self, s):
         self._buf.append(s)
 
     def _flush(self):
-        if self._buf:
-            self.appendPlainText("\n".join(self._buf))
+        """Svuota il buffer di log nel QPlainTextEdit.
+
+        Durante la chiusura dell'interprete (`sys.is_finalizing()`) non si
+        toccano oggetti Qt: un override Python di Qt che fire in quel momento
+        farebbe abortire Shiboken (storePythonOverrideErrorOrPrint -> SIGABRT).
+        Le altre eccezioni vengono catturate internamente per lo stesso motivo."""
+        if sys.is_finalizing():
+            self._buf.clear()
+            return
+        try:
+            if self._buf:
+                self.appendPlainText("\n".join(self._buf))
+                self._buf.clear()
+                if self._autoscroll:
+                    cursor = self.textCursor()
+                    cursor.movePosition(QTextCursor.MoveOperation.End)
+                    self.setTextCursor(cursor)
+                    self.ensureCursorVisible()
+        except Exception:
             self._buf.clear()
 
+    def set_autoscroll(self, enabled: bool) -> None:
+        self._autoscroll = enabled
 
-class SigWriter:
-    """File-like per catturare print() di scraper.py."""
-    def __init__(self, bridge):
-        self.b = bridge
+    def copy_log(self) -> None:
+        QApplication.clipboard().setText(self.toPlainText())
 
-    def write(self, s):
-        if s.strip():
-            self.b.text.emit(s.strip())
-        return len(s)
-
-    def flush(self):
-        pass
+    def clear_log(self) -> None:
+        self.clear()
 
 
 # ---------- runner: un job alla volta, annullabile ----------
@@ -143,14 +174,24 @@ class Runner(QObject):
         return True
 
     def _done(self, t, cb):
-        _RUNNERS.discard(self)
-        self.busy.emit(False)
-        if t.cancelled():
-            LOG.warning("Job annullato")
-        elif t.exception():
-            LOG.error("Job fallito", exc_info=t.exception())
-        elif cb:
-            cb(t.result())
+        """Callback alla fine di un task asyncio.
+
+        Emette segnali Qt e chiama il callback di completamento. Ogni
+        eccezione viene catturata: un errore qui si propagherebbe attraverso
+        i segnali Qt fino a Shiboken, provocando SIGABRT."""
+        try:
+            self.busy.emit(False)
+        except Exception:
+            pass
+        try:
+            if t.cancelled():
+                LOG.warning("Job annullato")
+            elif t.exception():
+                LOG.error("Job fallito", exc_info=t.exception())
+            elif cb:
+                cb(t.result())
+        except BaseException as e:
+            LOG.error("Errore nel callback di fine job: %s", e)
 
     def cancel(self):
         if self.task and not self.task.done():
@@ -195,22 +236,16 @@ async def run_download(cfg, urls, progress):
     return sum(s.status is SongStatus.DONE for s in songs), len(songs)
 
 
-async def run_recorder(cfg):
-    from bot.recorder.runner import RecorderRunner
-
-    return await RecorderRunner(cfg, LOG).run()
-
-
 async def run_var(cfg, args):
     from var import _run  # var.py in root
 
-    return await _run(args, cfg, LOG)
-
-
-async def run_scraper(url, token, bridge):
-    import scraper  # richiede CWD = root (load_dotenv("bot/.env"))
-
-    w = SigWriter(bridge)
-    tok = token or os.getenv("AMP_BEARER_TOKEN") or scraper.DEFAULT_BEARER_TOKEN
-    with contextlib.redirect_stdout(w), contextlib.redirect_stderr(w):
-        await scraper.run(url, tok)
+    try:
+        return await _run(args, cfg, LOG)
+    except SystemExit as e:
+        # SystemExit (es. album non trovato nel DB) non deve diventare
+        # eccezione del task asyncio: durante lo shutdown di PySide6
+        # verrebbe stampata da _PyErr_PrintEx -> handle_system_exit ->
+        # Py_Exit, provocando SIGABRT. La convertiamo in un errore
+        # registrato con codice di uscita 1.
+        LOG.error("Var: %s", e)
+        return 1

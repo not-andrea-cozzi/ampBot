@@ -3,8 +3,12 @@ from __future__ import annotations
 import os
 import signal
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Signal
+
+# Root del repo (cartella che contiene gui/, scraper.py, bot/, .env).
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class Proc(QObject):
@@ -30,6 +34,7 @@ class Proc(QObject):
         """Es. start("-m", "bot", "--record-spotify", ID) oppure
         start("scraper.py", url, "--token", tok)."""
         if self.p.state() == QProcess.ProcessState.NotRunning:
+            self.p.setWorkingDirectory(str(REPO_ROOT))
             self.p.start(sys.executable, ["-u", *args])
 
     def cancel(self):
