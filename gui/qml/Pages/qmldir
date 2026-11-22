@@ -1,0 +1,9 @@
+module Pages
+DownloadPage 1.0 DownloadPage.qml
+RecorderPage 1.0 RecorderPage.qml
+CatalogPage 1.0 CatalogPage.qml
+VarPage 1.0 VarPage.qml
+ScraperPage 1.0 ScraperPage.qml
+ActivityPage 1.0 ActivityPage.qml
+SettingsPage 1.0 SettingsPage.qml
+GalleryPage 1.0 GalleryPage.qml

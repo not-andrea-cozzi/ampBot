@@ -15,6 +15,7 @@ from bot.config.loader import AppConfig, ConfigLoader
 from bot.config.logging_setup import LoggerSetup
 from bot.core.cover_manager import CoverManager
 from bot.core.downloader import Downloader
+from bot.events import EventSink, SongEvent, Stage
 from bot.matching.text_cleaner import TextCleaner
 from bot.database.session import create_engine, create_session_factory
 from bot.models.file_manager import SongFileManager
@@ -182,6 +183,7 @@ class BotOrchestrator:
         self,
         config: Optional[AppConfig] = None,
         logger: Optional[logging.Logger] = None,
+        on_event: Optional[EventSink] = None,
     ) -> None:
         # Il CLI passa una config già validata e un logger già configurato;
         # l'API diretta (`BotOrchestrator().run()`) ricade sui default da .env.
@@ -189,6 +191,9 @@ class BotOrchestrator:
         self.logger = logger or LoggerSetup.configure(
             self.config.logging, debug_mode=self.config.app.debug
         )
+        # Sink opzionale per il progresso per-traccia (GUI). None = nessun
+        # cambiamento rispetto al comportamento storico.
+        self._on_event = on_event
 
         self.output_dir = self.config.app.output_dir
         self.temp_dir = os.path.join(self.output_dir, ".temp_download")
@@ -198,6 +203,38 @@ class BotOrchestrator:
         )
         # Cache per-run dei metadati già risolti (riuso tra song duplicate).
         self.metadata_cache = MetadataCache()
+
+    def _emit(
+        self,
+        song: Song,
+        stage: Stage,
+        status: str,
+        error: Optional[str] = None,
+    ) -> None:
+        """Notifica il sink di progresso, se presente.
+
+        Un'eccezione del sink non deve mai interrompere il run: viene loggata
+        a livello DEBUG e ignorata.
+        """
+        if self._on_event is None:
+            return
+        try:
+            meta = getattr(song, "meta", None)
+            title = (meta.title if meta is not None else "") or ""
+            if not title:
+                title = song.raw.get("title", "") or ""
+            self._on_event(
+                SongEvent(
+                    song_id=song.song_id,
+                    video_id=song.video_id,
+                    stage=stage,
+                    status=status,
+                    title=title,
+                    error=error,
+                )
+            )
+        except Exception:
+            self.logger.debug("[events] sink fallito", exc_info=True)
 
     # ── run ──────────────────────────────────────────────────────────────────
 
@@ -414,7 +451,10 @@ class BotOrchestrator:
 
         batches = await asyncio.gather(*(_download_one(u) for u in urls))
         all_songs: List[Song] = [song for batch in batches for song in batch]
-        return await asyncio.to_thread(self._dedupe_songs, all_songs)
+        unique_songs = await asyncio.to_thread(self._dedupe_songs, all_songs)
+        for song in unique_songs:
+            self._emit(song, Stage.DOWNLOAD, "done")
+        return unique_songs
 
     @staticmethod
     def _dedupe_songs(songs: List[Song]) -> List[Song]:
@@ -503,19 +543,25 @@ class BotOrchestrator:
 
         async def _resolve_one(song: Song) -> None:
             processor = self._make_processor(resources)
+            self._emit(song, Stage.RESOLVE, "start")
             try:
                 await asyncio.wait_for(
                     processor._resolve_metadata(song), timeout=tag_timeout
                 )
             except asyncio.TimeoutError:
+                message = f"Timeout dopo {tag_timeout}s"
                 self.logger.error(
                     f"[SongProcessor] Timeout ({tag_timeout}s) per {song.video_id}"
                 )
-                song.mark_error(f"Timeout dopo {tag_timeout}s")
+                song.mark_error(message)
+                self._emit(song, Stage.RESOLVE, "error", message)
             except Exception as exc:
                 self.logger.error(
                     f"[SongProcessor] Errore nell'elaborazione di {song.video_id}: {exc}"
                 )
+                self._emit(song, Stage.RESOLVE, "error", str(exc))
+            else:
+                self._emit(song, Stage.RESOLVE, "done")
             finally:
                 await processor.close()
 
@@ -528,19 +574,31 @@ class BotOrchestrator:
         # Fase 3: scrittura tag + rinomina (concorrente).
         async def _write_one(song: Song) -> None:
             processor = self._make_processor(resources)
+            self._emit(song, Stage.WRITE, "start")
             try:
                 await asyncio.wait_for(
                     processor._write_and_rename(song), timeout=tag_timeout
                 )
             except asyncio.TimeoutError:
+                message = f"Timeout dopo {tag_timeout}s"
                 self.logger.error(
                     f"[SongProcessor] Timeout ({tag_timeout}s) per {song.video_id}"
                 )
-                song.mark_error(f"Timeout dopo {tag_timeout}s")
+                song.mark_error(message)
+                self._emit(song, Stage.WRITE, "error", message)
             except Exception as exc:
                 self.logger.error(
                     f"[SongProcessor] Errore nell'elaborazione di {song.video_id}: {exc}"
                 )
+                self._emit(song, Stage.WRITE, "error", str(exc))
+            else:
+                # _write_and_rename non solleva: segnala l'errore sulla song.
+                if song.status is SongStatus.ERROR:
+                    self._emit(
+                        song, Stage.WRITE, "error", song.error or "errore scrittura"
+                    )
+                else:
+                    self._emit(song, Stage.WRITE, "done")
             finally:
                 await processor.close()
 
@@ -588,3 +646,25 @@ class BotOrchestrator:
             f"[BotOrchestrator] Riepilogo completato. "
             f"Controlla {miss_log} e i log WARNING per i brani non trovati."
         )
+
+    # ── alias pubblici (GUI e var.py) ───────────────────────────────────────
+    # Evitano di dipendere dai metodi privati; la logica resta una sola.
+
+    async def open_resources(self) -> RunResources:
+        return await self._open_resources()
+
+    def make_processor(self, resources: RunResources) -> SongProcessor:
+        return self._make_processor(resources)
+
+    def ensure_dirs(self) -> None:
+        return self._ensure_dirs()
+
+    def cleanup_temp_dir(self) -> None:
+        return self._cleanup_temp_dir()
+
+    async def download_all(self, urls: List[str]) -> List[Song]:
+        return await self._download_all(urls)
+
+    @classmethod
+    def is_youtube_url(cls, value: str) -> bool:
+        return cls._is_youtube_url(value)

@@ -41,6 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.config.loader import AppConfig, ConfigLoader
 from bot.config.logging_setup import LoggerSetup
 from bot.database.services.album import AlbumService
+from bot.events import EventSink, Stage
 from bot.matching.best_match import strip_parenthetical
 from bot.matching.patterns import MusicPatterns
 from bot.matching.text_cleaner import TextCleaner
@@ -463,6 +464,7 @@ async def _process_pair(
 ) -> bool:
     async with semaphore:
         if track is None:
+            orchestrator._emit(song, Stage.WRITE, "error", "nessuna traccia DB")
             return False
         try:
             _apply_db_meta(song, album, track, force_various=force_various)
@@ -477,12 +479,14 @@ async def _process_pair(
                 _apply_db_meta(song, album, track, force_various=force_various)
 
             await _write_song(song, orchestrator, resources, logger)
+            orchestrator._emit(song, Stage.WRITE, "done")
             return True
         except Exception as exc:
             logger.error(
                 f"[var] Errore su '{song.raw.get('title') or song.video_id}': {exc}",
                 exc_info=True,
             )
+            orchestrator._emit(song, Stage.WRITE, "error", str(exc))
             return False
 
 
@@ -494,6 +498,7 @@ async def _run(
     args: argparse.Namespace,
     config: AppConfig,
     logger: logging.Logger,
+    on_event: Optional[EventSink] = None,
 ) -> int:
     if not config.database.enabled:
         logger.error(
@@ -501,7 +506,7 @@ async def _run(
         )
         return 2
 
-    orchestrator = BotOrchestrator(config=config, logger=logger)
+    orchestrator = BotOrchestrator(config=config, logger=logger, on_event=on_event)
     await asyncio.to_thread(orchestrator._ensure_dirs)
 
     resources = await orchestrator._open_resources()
@@ -592,6 +597,10 @@ async def _run(
         await resources.aclose()
         await asyncio.to_thread(SongMetaWriter.close_cover_client)
         await asyncio.to_thread(orchestrator._cleanup_temp_dir)
+
+
+# Alias pubblico per la GUI; `_run` resta per compatibilità.
+run = _run
 
 
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:

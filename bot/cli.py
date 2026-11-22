@@ -145,6 +145,10 @@ def _redacted(config: AppConfig) -> dict:
     return data
 
 
+# Alias pubblico per la GUI (valori effettivi senza segreti).
+redacted_config = _redacted
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point del CLI. Ritorna il codice di uscita del processo."""
     args = build_parser().parse_args(argv)
