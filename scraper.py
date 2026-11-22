@@ -66,10 +66,7 @@ DEFAULT_USER_AGENT = (
 )
 
 DEFAULT_BEARER_TOKEN = (
-    "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ."
-    "eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkzOTAwNzA4LCJleHAiOjE3OTk5NDg3MDgs"
-    "InJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ."
-    "7L-PYJHjO8PpFdhKS-OSkf_snyFvg5cq-JDERUs_N_UcUX9Vk0kf1WLatgDeEvhB_Arg1b5Tl-99G1v6hUwH0A"
+"eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkzOTAwNzA4LCJleHAiOjE3OTk5NDg3MDgsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.7L-PYJHjO8PpFdhKS-OSkf_snyFvg5cq-JDERUs_N_UcUX9Vk0kf1WLatgDeEvhB_Arg1b5Tl-99G1v6hUwH0A"
 )
 
 EXTENDED_QUERY_PARAMS = {
@@ -650,12 +647,6 @@ async def process_album(
                     merged_track.upc = merged_album.upc
 
                 orm_track = merged_track_to_orm(merged_track)
-                print(
-                    f"   DEBUG preview_url track {song_id}: "
-                    f"merged={merged_track.preview_url!r} "
-                    f"orm={orm_track.preview_url!r} "
-                    f"artwork={orm_track.artwork_url!r}"
-                )
                 await save_track_to_db(session, orm_track)
                 print(
                     f"   Traccia salvata: {orm_track.track_name} "

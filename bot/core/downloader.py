@@ -27,27 +27,30 @@ class _YtdlpLogger:
 
 
 class Downloader:
-    """Gestisce il download audio tramite yt-dlp alla massima qualità nativa.
+    """Gestisce il download audio tramite yt-dlp con priorità a M4A nativo.
 
     Strategia audio:
-    - Preferisce sempre stream nativi M4A/AAC (es. formato 141 a 256 kbps con
-      cookie Premium, o 140 a 128 kbps standard) evitando qualsiasi transcoding.
-    - Solo in caso di fallback su formati non-AAC (es. WebM/Opus), converte una
-      sola volta in M4A a 256 kbps per minimizzare la perdita di generazione.
+    - Prima cerca uno stream audio nativo M4A con bitrate >= 125 kbps
+      (copre i 128k/130k/140k+ di YouTube senza ricodificare).
+    - Se non è disponibile, sceglie il miglior stream audio in assoluto
+      ordinato per bitrate (abr) e sample rate (asr), e lo converte una sola
+      volta in M4A tramite FFmpeg per compatibilità con il tagging MP4.
 
     Le API pubbliche sono async e delegano il lavoro sincrono di yt-dlp a
     `asyncio.to_thread` per non bloccare l'event loop.
     """
 
     TARGET_CODEC = "m4a"
-    FALLBACK_TRANSCODE_KBPS = "256"
+    MIN_NATIVE_M4A_KBPS = 120
+    FALLBACK_TRANSCODE_KBPS = "125"
 
-    # Cascata di player_client predefiniti (vuoto = default di yt-dlp).
+    # Cascata di player_client: parte dal default di yt-dlp per accedere a tutti
+    # gli stream migliori, usando gli altri solo come fallback.
     _FALLBACK_CLIENTS: list[list[str]] = [
-        ["android", "ios"],
-        ["web", "mweb"],
-        ["tv"],
         [],
+        ["web", "mweb"],
+        ["android", "ios"],
+        ["tv"],
     ]
 
     def __init__(
@@ -106,12 +109,13 @@ class Downloader:
             opts["cookiesfrombrowser"] = self.ytdlp.cookies_from_browser
 
     def _base_opts(self) -> dict:
-        """Opzioni comuni di yt-dlp per il download audio."""
+        """Opzioni comuni di yt-dlp per il download audio e conversione in M4A."""
         opts: dict = {
-            # 1) M4A nativo (zero transcoding, 256k con Premium / 128k standard)
-            # 2) AAC in contenitore MP4 (solo remux lossless verso M4A)
-            # 3) Miglior audio disponibile (es. Opus/WebM -> singola conversione 256k)
-            "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+            "format": (
+                f"bestaudio[ext={self.TARGET_CODEC}]"
+                f"[abr>={self.MIN_NATIVE_M4A_KBPS}]/bestaudio/best"
+            ),
+            "format_sort": ["abr", "asr"],
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -280,8 +284,11 @@ class Downloader:
                             is_ytmusic_source=is_ytmusic_source,
                         )
                         local_songs.append(song)
+                        abr = entry.get("abr") or "?"
+                        ext = entry.get("ext") or "?"
                         self.logger.debug(
-                            f"[Downloader] Scaricato: {song.video_id} -> {song.path_original}"
+                            f"[Downloader] Scaricato: {song.video_id} -> "
+                            f"{song.path_original} (sorgente: {ext}, {abr} kbps)"
                         )
             except Exception as exc:
                 msg = str(exc)
